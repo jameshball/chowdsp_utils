@@ -94,13 +94,30 @@ public:
         float* output;
     };
 
+    enum class Interpolation { lanczos, linear };
+
+    // A group of control channels may encode an exact all-zero boundary and
+    // distinguish negative/explicit values by the sign of its first channel.
+    // Preserve those boundaries with synchronized linear reconstruction, while
+    // retaining Lanczos elsewhere. Wholly explicit groups cannot ring negative.
+    struct ControlSignalGuard {
+        size_t firstChannel;
+        size_t numChannels;
+    };
+
     /** Process channels with matching ratios, phases and write positions, sharing kernel evaluation.
      *  Reset and process these resamplers together. Each output needs room for
      *  floor(chunkSize * ratio) + 1 samples per chunk of at most BUFFER_SIZE / 2 inputs.
      */
-    static size_t processChannels(const Channel* channels, size_t numChannels, size_t numSamples) noexcept {
+    // Linear interpolation uses the same source position, history and output
+    // count. It preserves control-signal steps without Lanczos overshoot.
+    static size_t processChannels(const Channel* channels, size_t numChannels, size_t numSamples, Interpolation interpolation = Interpolation::lanczos, const ControlSignalGuard* guard = nullptr) noexcept {
         if (numChannels == 0) {
             return 0;
+        }
+        if (guard != nullptr && (guard->numChannels == 0 || guard->firstChannel >= numChannels
+            || guard->numChannels > numChannels - guard->firstChannel)) {
+            guard = nullptr;
         }
         size_t samplesGenerated = 0;
         for (size_t samplesProcessed = 0; samplesProcessed < numSamples;) {
@@ -113,7 +130,7 @@ public:
                 }
             }
             samplesGenerated += populateNext(channels, numChannels, samplesGenerated,
-                                             size_t((double) count * channels[0].resampler->ratio) + 1);
+                                             size_t((double) count * channels[0].resampler->ratio) + 1, interpolation, guard);
             samplesProcessed += count;
         }
         return samplesGenerated;
@@ -173,7 +190,7 @@ private:
         return (1.0f - frac) * state[idx0] + frac * state[idx0 + 1];
     }
 
-    static void read(const Channel* channels, size_t numChannels, size_t outputIndex, double xBack) {
+    static void read(const Channel* channels, size_t numChannels, size_t outputIndex, double xBack, Interpolation interpolation, const ControlSignalGuard* guard) {
         const auto& first = *channels[0].resampler;
         double p0 = first.wp - xBack;
         auto idx0 = (int) floor(p0);
@@ -181,6 +198,41 @@ private:
 
         idx0 = (idx0 + (int) BUFFER_SIZE) & ((int) BUFFER_SIZE - 1);
         idx0 += int(idx0 <= (int) A) * (int) BUFFER_SIZE;
+
+        bool explicitControl = false;
+        if (guard != nullptr) {
+            bool negative = false, nonNegative = false, zero = false;
+            for (size_t i = 0; i < filterWidth; ++i) {
+                const auto index = idx0 - (int) A + (int) i;
+                const auto value = channels[guard->firstChannel].resampler->state[index];
+                negative = negative || value < 0;
+                nonNegative = nonNegative || value >= 0;
+                bool allZero = true;
+                for (size_t channel = guard->firstChannel; channel < guard->firstChannel + guard->numChannels; ++channel) {
+                    allZero = allZero && channels[channel].resampler->state[index] == 0;
+                }
+                zero = zero || allZero;
+            }
+            explicitControl = !negative;
+            if (zero || (negative && nonNegative)) { interpolation = Interpolation::linear; }
+        }
+        const auto preserveControl = [&](size_t channel, float value) {
+            return explicitControl && channel >= guard->firstChannel && channel - guard->firstChannel < guard->numChannels
+                ? std::max(0.0f, value) : value;
+        };
+
+        if (interpolation == Interpolation::linear) {
+            // The kernel's off0 = 1 - fraction centres it on idx0 - 1.
+            // Reusing this position also handles history across input blocks.
+            const auto fraction = static_cast<float>(1.0 - off0);
+            for (size_t channel = 0; channel < numChannels; ++channel) {
+                const auto& state = channels[channel].resampler->state;
+                const auto left = state[idx0 - 1];
+                const auto right = state[idx0];
+                channels[channel].output[outputIndex] = preserveControl(channel, fraction == 0.0f ? left : (1.0f - fraction) * left + fraction * right);
+            }
+            return;
+        }
 
         double off0byto = off0 * tableObs;
         auto tidx = (int) off0byto;
@@ -199,7 +251,7 @@ private:
                 auto dn = xsimd::load_unaligned(&first.state[idx0 - (int) A + (int) i]);
                 rv += weightFor(i) * dn;
             }
-            channels[0].output[outputIndex] = xsimd::reduce_add(rv);
+            channels[0].output[outputIndex] = preserveControl(0, xsimd::reduce_add(rv));
             return;
         }
 
@@ -214,15 +266,15 @@ private:
                 auto dn = xsimd::load_unaligned(&channels[channel].resampler->state[idx0 - (int) A + (int) i]);
                 rv += weights[i / SR::size] * dn;
             }
-            channels[channel].output[outputIndex] = xsimd::reduce_add(rv);
+            channels[channel].output[outputIndex] = preserveControl(channel, xsimd::reduce_add(rv));
         }
     }
 
-    static size_t populateNext(const Channel* channels, size_t numChannels, size_t outputOffset, size_t max) {
+    static size_t populateNext(const Channel* channels, size_t numChannels, size_t outputOffset, size_t max, Interpolation interpolation, const ControlSignalGuard* guard) {
         auto& first = *channels[0].resampler;
         size_t populated = 0;
         while (populated < max && (first.phaseI - first.phaseO) > A + 1) {
-            read(channels, numChannels, outputOffset + populated, first.phaseI - first.phaseO);
+            read(channels, numChannels, outputOffset + populated, first.phaseI - first.phaseO, interpolation, guard);
             first.phaseO += first.dPhaseO;
             populated++;
         }
